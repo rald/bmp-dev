@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+class PlayerWindow;
+
 enum LoopMode {
     LOOP_OFF = 0,
     LOOP_ALL = 1,
@@ -36,11 +38,24 @@ struct PlaylistItem {
     std::string title;
 };
 
+struct PlayerConfig {
+    bool dark_mode = true;
+};
+
 static std::string trim_cr_lf(const std::string& s) {
     size_t start = s.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return "";
     size_t end = s.find_last_not_of(" \t\r\n");
     return s.substr(start, end - start + 1);
+}
+
+static std::string to_lower_ascii(std::string s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] >= 'A' && s[i] <= 'Z') {
+            s[i] = static_cast<char>(s[i] - 'A' + 'a');
+        }
+    }
+    return s;
 }
 
 static std::string dir_from_path(const std::string& path) {
@@ -51,6 +66,93 @@ static std::string dir_from_path(const std::string& path) {
 static std::string basename_from_path(const std::string& path) {
     size_t pos = path.find_last_of("/\\");
     return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
+static std::string stem_from_path(const std::string& path) {
+    std::string base = basename_from_path(path);
+    size_t dot = base.find_last_of('.');
+    if (dot == std::string::npos || dot == 0) return base;
+    return base.substr(0, dot);
+}
+
+static std::string get_temp_dir_path() {
+    char temp_dir[MAX_PATH];
+    DWORD len = GetTempPathA(MAX_PATH, temp_dir);
+    if (len > 0 && len < MAX_PATH) {
+        std::string p(temp_dir);
+        if (!p.empty() && p.back() != '\\' && p.back() != '/') {
+            p.push_back('\\');
+        }
+        return p;
+    }
+    return "";
+}
+
+static std::string get_status_file_path() {
+    std::string dir = get_temp_dir_path();
+    return dir.empty() ? "bmp.txt" : (dir + "bmp.txt");
+}
+
+static std::string get_home_dir_path() {
+    char profile[MAX_PATH];
+    DWORD len = GetEnvironmentVariableA("USERPROFILE", profile, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::string p(profile);
+        if (!p.empty() && p.back() != '\\' && p.back() != '/') {
+            p.push_back('\\');
+        }
+        return p;
+    }
+    char drive[MAX_PATH], path[MAX_PATH];
+    DWORD dlen = GetEnvironmentVariableA("HOMEDRIVE", drive, MAX_PATH);
+    DWORD plen = GetEnvironmentVariableA("HOMEPATH", path, MAX_PATH);
+    if (dlen > 0 && plen > 0 && dlen < MAX_PATH && plen < MAX_PATH) {
+        std::string p = std::string(drive) + std::string(path);
+        if (!p.empty() && p.back() != '\\' && p.back() != '/') {
+            p.push_back('\\');
+        }
+        return p;
+    }
+    return "";
+}
+
+static std::string get_config_file_path() {
+    std::string home = get_home_dir_path();
+    return home.empty() ? ".bmprc" : (home + ".bmprc");
+}
+
+static PlayerConfig load_config() {
+    PlayerConfig cfg;
+    std::ifstream in(get_config_file_path().c_str());
+    if (!in.is_open()) return cfg;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim_cr_lf(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+
+        std::string key = to_lower_ascii(trim_cr_lf(line.substr(0, eq)));
+        std::string val = to_lower_ascii(trim_cr_lf(line.substr(eq + 1)));
+
+        if (key == "theme" || key == "mode") {
+            if (val == "dark" || val == "1" || val == "true") {
+                cfg.dark_mode = true;
+            } else if (val == "light" || val == "0" || val == "false") {
+                cfg.dark_mode = false;
+            }
+        }
+    }
+    return cfg;
+}
+
+static void save_config(const PlayerConfig& cfg) {
+    std::ofstream out(get_config_file_path().c_str(), std::ios::out | std::ios::trunc);
+    if (!out.is_open()) return;
+    out << "# BMP MP3 Player configuration\n";
+    out << "theme=" << (cfg.dark_mode ? "dark" : "light") << "\n";
 }
 
 static bool is_abs_win_path(const std::string& p) {
@@ -76,6 +178,42 @@ static std::string format_time(double seconds) {
     return std::string(buf);
 }
 
+struct FileChooserThemeGuard {
+    uchar prev_r, prev_g, prev_b;
+    uchar prev2_r, prev2_g, prev2_b;
+    uchar prev_fg_r, prev_fg_g, prev_fg_b;
+    uchar prev_sel_r, prev_sel_g, prev_sel_b;
+    bool active = false;
+
+    explicit FileChooserThemeGuard(bool dark) {
+        Fl::get_color(FL_BACKGROUND_COLOR, prev_r, prev_g, prev_b);
+        Fl::get_color(FL_BACKGROUND2_COLOR, prev2_r, prev2_g, prev2_b);
+        Fl::get_color(FL_FOREGROUND_COLOR, prev_fg_r, prev_fg_g, prev_fg_b);
+        Fl::get_color(FL_SELECTION_COLOR, prev_sel_r, prev_sel_g, prev_sel_b);
+
+        if (dark) {
+            Fl::background(30, 30, 34);
+            Fl::background2(22, 22, 26);
+            Fl::foreground(235, 235, 240);
+            Fl::set_color(FL_SELECTION_COLOR, fl_rgb_color(70, 130, 210));
+        } else {
+            Fl::background(235, 235, 235);
+            Fl::background2(255, 255, 255);
+            Fl::foreground(0, 0, 0);
+            Fl::set_color(FL_SELECTION_COLOR, fl_rgb_color(prev_sel_r, prev_sel_g, prev_sel_b));
+        }
+        active = true;
+    }
+
+    ~FileChooserThemeGuard() {
+        if (!active) return;
+        Fl::background(prev_r, prev_g, prev_b);
+        Fl::background2(prev2_r, prev2_g, prev2_b);
+        Fl::foreground(prev_fg_r, prev_fg_g, prev_fg_b);
+        Fl::set_color(FL_SELECTION_COLOR, fl_rgb_color(prev_sel_r, prev_sel_g, prev_sel_b));
+    }
+};
+
 struct AudioPlayer {
     ma_engine engine;
     ma_sound sound;
@@ -91,12 +229,16 @@ struct AudioPlayer {
     std::string last_time_label;
     double seek_cooldown_until = 0.0;
 
+    std::string status_file_path;
+    std::string last_written_status;
+
     std::vector<PlaylistItem> playlist;
     std::vector<int> shuffle_order;
     int current_index = -1;
     int shuffle_pos = -1;
     std::mt19937 rng;
 
+    PlayerWindow* window = nullptr;
     Fl_Box* title_box = nullptr;
     Fl_Box* time_box = nullptr;
     Fl_Button* play_btn = nullptr;
@@ -107,6 +249,9 @@ struct AudioPlayer {
     Fl_Multi_Browser* list_browser = nullptr;
 
     AudioPlayer() {
+        status_file_path = get_status_file_path();
+        write_status_value("Nothing", true);
+
         unsigned seed = static_cast<unsigned>(std::time(nullptr)) ^ static_cast<unsigned>(GetTickCount());
         rng.seed(seed);
 
@@ -117,8 +262,28 @@ struct AudioPlayer {
 
     ~AudioPlayer() {
         unload_sound();
+        write_status_value("Nothing", true);
         if (engine_ready) {
             ma_engine_uninit(&engine);
+        }
+    }
+
+    void write_status_value(const std::string& value, bool force = false) {
+        if (!force && value == last_written_status) return;
+        std::ofstream out(status_file_path.c_str(), std::ios::out | std::ios::trunc);
+        if (out.is_open()) {
+            out << value;
+            out.flush();
+            last_written_status = value;
+        }
+    }
+
+    void sync_now_playing_file(bool force = false) {
+        if (sound_loaded && is_playing &&
+            current_index >= 0 && current_index < static_cast<int>(playlist.size())) {
+            write_status_value(stem_from_path(playlist[current_index].path), force);
+        } else {
+            write_status_value("Nothing", force);
         }
     }
 
@@ -171,6 +336,7 @@ struct AudioPlayer {
         if (play_btn) play_btn->label("Play");
         if (pos_slider) pos_slider->value(0.0);
         set_time_label_if_changed("00:00 / 00:00");
+        sync_now_playing_file();
     }
 
     void rebuild_shuffle_order(int keep_current_idx) {
@@ -270,11 +436,13 @@ struct AudioPlayer {
                 if (play_btn) play_btn->label("Play");
             }
 
+            sync_now_playing_file();
             refresh_browser();
             update_position_ui();
             return true;
         } else {
             if (title_box) title_box->copy_label(("Failed: " + playlist[current_index].title).c_str());
+            sync_now_playing_file();
             refresh_browser();
             return false;
         }
@@ -535,6 +703,7 @@ struct AudioPlayer {
             is_playing = true;
             if (play_btn) play_btn->label("Pause");
         }
+        sync_now_playing_file();
     }
 
     void stop() {
@@ -546,6 +715,7 @@ struct AudioPlayer {
         seek_cooldown_until = 0.0;
         if (play_btn) play_btn->label("Play");
         if (pos_slider) pos_slider->value(0.0);
+        sync_now_playing_file();
         update_position_ui();
     }
 
@@ -586,7 +756,10 @@ struct AudioPlayer {
     }
 
     void update_position_ui() {
-        if (!sound_loaded) return;
+        if (!sound_loaded) {
+            sync_now_playing_file();
+            return;
+        }
 
         ma_uint64 cursor_frames = 0;
         ma_uint64 length_frames = 0;
@@ -623,13 +796,19 @@ struct AudioPlayer {
 
         if (is_playing && loop_mode != LOOP_ONE && ma_sound_at_end(&sound)) {
             next_track(false);
+            return;
         }
+
+        sync_now_playing_file();
     }
 };
 
 class PlayerWindow : public Fl_Window {
 public:
+    bool dark_mode = true;
+
     Fl_Box* title_box = nullptr;
+    Fl_Button* theme_btn = nullptr;
     Fl_Hor_Slider* pos_slider = nullptr;
     Fl_Box* time_box = nullptr;
 
@@ -654,12 +833,89 @@ public:
 
     PlayerWindow(int w, int h, const char* title) : Fl_Window(w, h, title) {}
 
+    void apply_theme(bool dark, bool persist = true) {
+        dark_mode = dark;
+        if (persist) {
+            PlayerConfig cfg;
+            cfg.dark_mode = dark_mode;
+            save_config(cfg);
+        }
+
+        Fl_Color bg       = dark ? fl_rgb_color(30, 30, 34)    : FL_BACKGROUND_COLOR;
+        Fl_Color panel_bg = dark ? fl_rgb_color(44, 44, 50)    : fl_rgb_color(235, 235, 235);
+        Fl_Color btn_bg   = dark ? fl_rgb_color(52, 52, 60)    : FL_BACKGROUND_COLOR;
+        Fl_Color list_bg  = dark ? fl_rgb_color(22, 22, 26)    : FL_BACKGROUND2_COLOR;
+        Fl_Color fg       = dark ? fl_rgb_color(235, 235, 240) : FL_FOREGROUND_COLOR;
+        Fl_Color accent   = dark ? fl_rgb_color(70, 130, 210)  : FL_SELECTION_COLOR;
+        Fl_Color light_on = dark ? fl_rgb_color(255, 210, 80)  : FL_YELLOW;
+
+        color(bg);
+
+        if (title_box) {
+            title_box->color(panel_bg);
+            title_box->labelcolor(fg);
+        }
+        if (time_box) {
+            time_box->color(bg);
+            time_box->labelcolor(fg);
+        }
+        if (vol_label) {
+            vol_label->labelcolor(fg);
+        }
+
+        if (pos_slider) {
+            pos_slider->color(panel_bg);
+            pos_slider->selection_color(accent);
+            pos_slider->labelcolor(fg);
+        }
+        if (vol_slider) {
+            vol_slider->color(panel_bg);
+            vol_slider->selection_color(accent);
+            vol_slider->labelcolor(fg);
+            vol_slider->textcolor(fg);
+        }
+
+        if (list_browser) {
+            list_browser->color(list_bg);
+            list_browser->textcolor(fg);
+            list_browser->selection_color(accent);
+            list_browser->labelcolor(fg);
+        }
+
+        Fl_Button* buttons[] = {
+            theme_btn, prev_btn, play_btn, stop_btn, next_btn,
+            add_btn, load_m3u_btn, save_m3u_btn, up_btn, down_btn, rem_btn, clr_btn
+        };
+        for (Fl_Button* b : buttons) {
+            if (!b) continue;
+            b->color(btn_bg);
+            b->labelcolor(fg);
+            b->selection_color(accent);
+        }
+
+        Fl_Light_Button* light_buttons[] = { shuffle_btn, loop_btn };
+        for (Fl_Light_Button* lb : light_buttons) {
+            if (!lb) continue;
+            lb->color(btn_bg);
+            lb->labelcolor(fg);
+            lb->selection_color(light_on);
+        }
+
+        if (theme_btn) {
+            theme_btn->label(dark ? "Light" : "Dark");
+        }
+
+        redraw();
+    }
+
     void layout_controls(int W, int H) {
         const int pad = 15;
         const int gap = 5;
         const int inner_w = std::max(200, W - pad * 2);
 
-        if (title_box) title_box->resize(pad, 12, inner_w, 28);
+        const int theme_w = 54;
+        if (title_box) title_box->resize(pad, 12, std::max(120, inner_w - theme_w - gap), 28);
+        if (theme_btn) theme_btn->resize(pad + inner_w - theme_w, 12, theme_w, 28);
 
         const int time_w = 96;
         const int slider_w = std::max(80, inner_w - time_w - 6);
@@ -732,9 +988,16 @@ static void tick_cb(void* userdata) {
     Fl::repeat_timeout(0.25, tick_cb, userdata);
 }
 
+static void theme_cb(Fl_Widget*, void* userdata) {
+    auto* win = static_cast<PlayerWindow*>(userdata);
+    win->apply_theme(!win->dark_mode, true);
+}
+
 static void add_mp3_cb(Fl_Widget*, void* userdata) {
     auto* player = static_cast<AudioPlayer*>(userdata);
+    bool dark = (player->window) ? player->window->dark_mode : true;
 
+    FileChooserThemeGuard guard(dark);
     Fl_File_Chooser chooser(".", "*.mp3", Fl_File_Chooser::MULTI, "Add MP3 Files");
     chooser.show();
 
@@ -760,17 +1023,35 @@ static void add_mp3_cb(Fl_Widget*, void* userdata) {
 
 static void load_m3u_cb(Fl_Widget*, void* userdata) {
     auto* player = static_cast<AudioPlayer*>(userdata);
-    const char* file = fl_file_chooser("Open M3U Playlist", "M3U Playlists (*.{m3u,m3u8})", nullptr);
-    if (file) {
-        player->load_m3u(file);
+    bool dark = (player->window) ? player->window->dark_mode : true;
+
+    FileChooserThemeGuard guard(dark);
+    Fl_File_Chooser chooser(".", "*.{m3u,m3u8}", Fl_File_Chooser::SINGLE, "Open M3U Playlist");
+    chooser.show();
+
+    while (chooser.shown()) {
+        Fl::wait();
+    }
+
+    if (chooser.count() > 0 && chooser.value(1)) {
+        player->load_m3u(chooser.value(1));
     }
 }
 
 static void save_m3u_cb(Fl_Widget*, void* userdata) {
     auto* player = static_cast<AudioPlayer*>(userdata);
-    const char* file = fl_file_chooser("Save M3U Playlist", "M3U Playlists (*.{m3u,m3u8})", "playlist.m3u");
-    if (file) {
-        std::string path(file);
+    bool dark = (player->window) ? player->window->dark_mode : true;
+
+    FileChooserThemeGuard guard(dark);
+    Fl_File_Chooser chooser("playlist.m3u", "*.{m3u,m3u8}", Fl_File_Chooser::CREATE, "Save M3U Playlist");
+    chooser.show();
+
+    while (chooser.shown()) {
+        Fl::wait();
+    }
+
+    if (chooser.count() > 0 && chooser.value(1)) {
+        std::string path(chooser.value(1));
         if (path.find('.') == std::string::npos) path += ".m3u";
         player->save_m3u(path);
     }
@@ -848,14 +1129,21 @@ static void clear_cb(Fl_Widget*, void* userdata) {
 int main(int argc, char** argv) {
     Fl::scheme("gtk+");
 
+    PlayerConfig cfg = load_config();
+
     PlayerWindow* win = new PlayerWindow(460, 370, "BMP MP3 Player");
     AudioPlayer player;
+    player.window = win;
 
-    win->title_box = new Fl_Box(15, 12, 430, 28, "No file loaded");
+    win->title_box = new Fl_Box(15, 12, 371, 28, "No file loaded");
     win->title_box->box(FL_FLAT_BOX);
     win->title_box->color(fl_rgb_color(235, 235, 235));
     win->title_box->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT | FL_ALIGN_CLIP);
     player.title_box = win->title_box;
+
+    win->theme_btn = new Fl_Button(391, 12, 54, 28, "Light");
+    win->theme_btn->clear_visible_focus();
+    win->theme_btn->callback(theme_cb, win);
 
     win->pos_slider = new Fl_Hor_Slider(15, 46, 330, 20);
     win->pos_slider->bounds(0.0, 1.0);
@@ -927,6 +1215,7 @@ int main(int argc, char** argv) {
     win->clr_btn->callback(clear_cb, &player);
 
     win->layout_controls(win->w(), win->h());
+    win->apply_theme(cfg.dark_mode, false);
     win->end();
     win->size_range(420, 260);
     win->show(argc, argv);
@@ -935,5 +1224,6 @@ int main(int argc, char** argv) {
 
     int rc = Fl::run();
     Fl::remove_timeout(tick_cb, &player);
+    player.write_status_value("Nothing", true);
     return rc;
 }
