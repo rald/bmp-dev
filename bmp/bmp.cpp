@@ -449,9 +449,7 @@ struct AudioPlayer {
         std::ofstream out(m3u_path.c_str());
         if (!out.is_open()) return false;
 
-        out << "#EXTM3U\n";
         for (size_t i = 0; i < playlist.size(); ++i) {
-            out << "#EXTINF:-1," << playlist[i].title << "\n";
             out << playlist[i].path << "\n";
         }
         return true;
@@ -629,6 +627,104 @@ struct AudioPlayer {
     }
 };
 
+class PlayerWindow : public Fl_Window {
+public:
+    Fl_Box* title_box = nullptr;
+    Fl_Hor_Slider* pos_slider = nullptr;
+    Fl_Box* time_box = nullptr;
+
+    Fl_Button* prev_btn = nullptr;
+    Fl_Button* play_btn = nullptr;
+    Fl_Button* stop_btn = nullptr;
+    Fl_Button* next_btn = nullptr;
+    Fl_Light_Button* shuffle_btn = nullptr;
+    Fl_Light_Button* loop_btn = nullptr;
+
+    Fl_Box* vol_label = nullptr;
+    Fl_Hor_Value_Slider* vol_slider = nullptr;
+    Fl_Multi_Browser* list_browser = nullptr;
+
+    Fl_Button* add_btn = nullptr;
+    Fl_Button* load_m3u_btn = nullptr;
+    Fl_Button* save_m3u_btn = nullptr;
+    Fl_Button* up_btn = nullptr;
+    Fl_Button* down_btn = nullptr;
+    Fl_Button* rem_btn = nullptr;
+    Fl_Button* clr_btn = nullptr;
+
+    PlayerWindow(int w, int h, const char* title) : Fl_Window(w, h, title) {}
+
+    void layout_controls(int W, int H) {
+        const int pad = 15;
+        const int gap = 5;
+        const int inner_w = std::max(200, W - pad * 2);
+
+        if (title_box) title_box->resize(pad, 12, inner_w, 28);
+
+        const int time_w = 96;
+        const int slider_w = std::max(80, inner_w - time_w - 6);
+        if (pos_slider) pos_slider->resize(pad, 46, slider_w, 20);
+        if (time_box) time_box->resize(pad + slider_w + 6, 46, time_w, 20);
+
+        const int transport_y = 76;
+        const int transport_h = 30;
+        const int fixed_transport = 54 + 62 + 54 + 54 + 92 + 88 + gap * 5;
+        double scale = static_cast<double>(inner_w) / static_cast<double>(std::max(1, fixed_transport));
+        int x = pad;
+        auto place_t = [&](Fl_Widget* w, int base_w) {
+            if (!w) return;
+            int bw = std::max(36, static_cast<int>(std::round(base_w * scale)));
+            w->resize(x, transport_y, bw, transport_h);
+            x += bw + gap;
+        };
+        place_t(prev_btn, 54);
+        place_t(play_btn, 62);
+        place_t(stop_btn, 54);
+        place_t(next_btn, 54);
+        place_t(shuffle_btn, 92);
+        if (loop_btn) {
+            int rem_w = std::max(56, (pad + inner_w) - x);
+            loop_btn->resize(x, transport_y, rem_w, transport_h);
+        }
+
+        const int vol_label_w = 58;
+        if (vol_label) vol_label->resize(pad, 115, vol_label_w, 22);
+        if (vol_slider) vol_slider->resize(pad + vol_label_w, 115, std::max(80, inner_w - vol_label_w), 22);
+
+        const int btn_h = 30;
+        const int bottom_y = std::max(185, H - pad - btn_h);
+        const int fixed_bottom = 72 + 76 + 76 + 42 + 48 + 45 + 41 + gap * 6;
+        double bscale = static_cast<double>(inner_w) / static_cast<double>(std::max(1, fixed_bottom));
+        x = pad;
+        auto place_b = [&](Fl_Widget* w, int base_w) {
+            if (!w) return;
+            int bw = std::max(32, static_cast<int>(std::round(base_w * bscale)));
+            w->resize(x, bottom_y, bw, btn_h);
+            x += bw + gap;
+        };
+        place_b(add_btn, 72);
+        place_b(load_m3u_btn, 76);
+        place_b(save_m3u_btn, 76);
+        place_b(up_btn, 42);
+        place_b(down_btn, 48);
+        place_b(rem_btn, 45);
+        if (clr_btn) {
+            int rem_w = std::max(34, (pad + inner_w) - x);
+            clr_btn->resize(x, bottom_y, rem_w, btn_h);
+        }
+
+        const int list_top = 148;
+        const int list_h = std::max(60, bottom_y - 10 - list_top);
+        if (list_browser) list_browser->resize(pad, list_top, inner_w, list_h);
+    }
+
+    void resize(int X, int Y, int W, int H) override {
+        Fl_Window::resize(X, Y, W, H);
+        layout_controls(W, H);
+        redraw();
+    }
+};
+
 // --- FLTK Callbacks ---
 static void tick_cb(void* userdata) {
     auto* player = static_cast<AudioPlayer*>(userdata);
@@ -752,75 +848,87 @@ static void clear_cb(Fl_Widget*, void* userdata) {
 int main(int argc, char** argv) {
     Fl::scheme("gtk+");
 
-    Fl_Window* win = new Fl_Window(460, 370, "BMP MP3 Player");
+    PlayerWindow* win = new PlayerWindow(460, 370, "BMP MP3 Player");
     AudioPlayer player;
 
-    player.title_box = new Fl_Box(15, 12, 430, 28, "No file loaded");
-    player.title_box->box(FL_FLAT_BOX);
-    player.title_box->color(fl_rgb_color(235, 235, 235));
-    player.title_box->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT | FL_ALIGN_CLIP);
+    win->title_box = new Fl_Box(15, 12, 430, 28, "No file loaded");
+    win->title_box->box(FL_FLAT_BOX);
+    win->title_box->color(fl_rgb_color(235, 235, 235));
+    win->title_box->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT | FL_ALIGN_CLIP);
+    player.title_box = win->title_box;
 
-    player.pos_slider = new Fl_Hor_Slider(15, 46, 330, 20);
-    player.pos_slider->bounds(0.0, 1.0);
-    player.pos_slider->value(0.0);
-    player.pos_slider->clear_visible_focus();
-    player.pos_slider->callback(pos_cb, &player);
-    player.pos_slider->when(FL_WHEN_CHANGED | FL_WHEN_RELEASE);
+    win->pos_slider = new Fl_Hor_Slider(15, 46, 330, 20);
+    win->pos_slider->bounds(0.0, 1.0);
+    win->pos_slider->value(0.0);
+    win->pos_slider->clear_visible_focus();
+    win->pos_slider->callback(pos_cb, &player);
+    win->pos_slider->when(FL_WHEN_CHANGED | FL_WHEN_RELEASE);
+    player.pos_slider = win->pos_slider;
 
-    player.time_box = new Fl_Box(352, 46, 93, 20, "00:00 / 00:00");
-    player.time_box->box(FL_FLAT_BOX);
-    player.time_box->color(win->color());
-    player.time_box->align(FL_ALIGN_INSIDE | FL_ALIGN_RIGHT | FL_ALIGN_CLIP);
+    win->time_box = new Fl_Box(352, 46, 93, 20, "00:00 / 00:00");
+    win->time_box->box(FL_FLAT_BOX);
+    win->time_box->color(win->color());
+    win->time_box->align(FL_ALIGN_INSIDE | FL_ALIGN_RIGHT | FL_ALIGN_CLIP);
+    player.time_box = win->time_box;
 
-    Fl_Button* prev_btn = new Fl_Button(15, 76, 54, 30, "Prev");
-    prev_btn->callback(prev_cb, &player);
+    win->prev_btn = new Fl_Button(15, 76, 54, 30, "Prev");
+    win->prev_btn->callback(prev_cb, &player);
 
-    player.play_btn = new Fl_Button(74, 76, 62, 30, "Play");
-    player.play_btn->callback(play_cb, &player);
+    win->play_btn = new Fl_Button(74, 76, 62, 30, "Play");
+    win->play_btn->callback(play_cb, &player);
+    player.play_btn = win->play_btn;
 
-    Fl_Button* stop_btn = new Fl_Button(141, 76, 54, 30, "Stop");
-    stop_btn->callback(stop_cb, &player);
+    win->stop_btn = new Fl_Button(141, 76, 54, 30, "Stop");
+    win->stop_btn->callback(stop_cb, &player);
 
-    Fl_Button* next_btn = new Fl_Button(200, 76, 54, 30, "Next");
-    next_btn->callback(next_cb, &player);
+    win->next_btn = new Fl_Button(200, 76, 54, 30, "Next");
+    win->next_btn->callback(next_cb, &player);
 
-    player.shuffle_btn = new Fl_Light_Button(260, 76, 92, 30, "Shuffle");
-    player.shuffle_btn->callback(shuffle_cb, &player);
+    win->shuffle_btn = new Fl_Light_Button(260, 76, 92, 30, "Shuffle");
+    win->shuffle_btn->callback(shuffle_cb, &player);
+    player.shuffle_btn = win->shuffle_btn;
 
-    player.loop_btn = new Fl_Light_Button(357, 76, 88, 30, "Loop: Off");
-    player.loop_btn->callback(loop_cb, &player);
+    win->loop_btn = new Fl_Light_Button(357, 76, 88, 30, "Loop: Off");
+    win->loop_btn->callback(loop_cb, &player);
+    player.loop_btn = win->loop_btn;
 
-    player.vol_slider = new Fl_Hor_Value_Slider(70, 115, 375, 22, "Volume");
-    player.vol_slider->align(FL_ALIGN_LEFT);
-    player.vol_slider->bounds(0.0, 1.0);
-    player.vol_slider->value(0.8);
-    player.vol_slider->callback(vol_cb, &player);
+    win->vol_label = new Fl_Box(15, 115, 58, 22, "Volume");
+    win->vol_label->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT | FL_ALIGN_CLIP);
 
-    player.list_browser = new Fl_Multi_Browser(15, 148, 430, 165);
-    player.list_browser->callback(browser_cb, &player);
+    win->vol_slider = new Fl_Hor_Value_Slider(73, 115, 372, 22);
+    win->vol_slider->bounds(0.0, 1.0);
+    win->vol_slider->value(0.8);
+    win->vol_slider->callback(vol_cb, &player);
+    player.vol_slider = win->vol_slider;
 
-    Fl_Button* add_btn = new Fl_Button(15, 323, 72, 30, "+ MP3");
-    add_btn->callback(add_mp3_cb, &player);
+    win->list_browser = new Fl_Multi_Browser(15, 148, 430, 165);
+    win->list_browser->callback(browser_cb, &player);
+    player.list_browser = win->list_browser;
 
-    Fl_Button* load_m3u_btn = new Fl_Button(92, 323, 76, 30, "Load M3U");
-    load_m3u_btn->callback(load_m3u_cb, &player);
+    win->add_btn = new Fl_Button(15, 323, 72, 30, "+ MP3");
+    win->add_btn->callback(add_mp3_cb, &player);
 
-    Fl_Button* save_m3u_btn = new Fl_Button(173, 323, 76, 30, "Save M3U");
-    save_m3u_btn->callback(save_m3u_cb, &player);
+    win->load_m3u_btn = new Fl_Button(92, 323, 76, 30, "Load M3U");
+    win->load_m3u_btn->callback(load_m3u_cb, &player);
 
-    Fl_Button* up_btn = new Fl_Button(254, 323, 42, 30, "Up");
-    up_btn->callback(up_cb, &player);
+    win->save_m3u_btn = new Fl_Button(173, 323, 76, 30, "Save M3U");
+    win->save_m3u_btn->callback(save_m3u_cb, &player);
 
-    Fl_Button* down_btn = new Fl_Button(301, 323, 48, 30, "Down");
-    down_btn->callback(down_cb, &player);
+    win->up_btn = new Fl_Button(254, 323, 42, 30, "Up");
+    win->up_btn->callback(up_cb, &player);
 
-    Fl_Button* rem_btn = new Fl_Button(354, 323, 45, 30, "Del");
-    rem_btn->callback(remove_cb, &player);
+    win->down_btn = new Fl_Button(301, 323, 48, 30, "Down");
+    win->down_btn->callback(down_cb, &player);
 
-    Fl_Button* clr_btn = new Fl_Button(404, 323, 41, 30, "Clr");
-    clr_btn->callback(clear_cb, &player);
+    win->rem_btn = new Fl_Button(354, 323, 45, 30, "Del");
+    win->rem_btn->callback(remove_cb, &player);
 
+    win->clr_btn = new Fl_Button(404, 323, 41, 30, "Clr");
+    win->clr_btn->callback(clear_cb, &player);
+
+    win->layout_controls(win->w(), win->h());
     win->end();
+    win->size_range(420, 260);
     win->show(argc, argv);
 
     Fl::add_timeout(0.25, tick_cb, &player);
