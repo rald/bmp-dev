@@ -5,24 +5,27 @@
 #include "miniaudio.h"
 
 #include <FL/Fl.H>
-#include <FL/Fl_Window.H>
+#include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Button.H>
-#include <FL/Fl_Light_Button.H>
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Hor_Slider.H>
 #include <FL/Fl_Hor_Value_Slider.H>
 #include <FL/Fl_Multi_Browser.H>
 #include <FL/Fl_File_Chooser.H>
+#include <FL/Fl_Image.H>
 
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class PlayerWindow;
@@ -178,6 +181,233 @@ static std::string format_time(double seconds) {
     return std::string(buf);
 }
 
+// --- Pretty 4x-Supersampled In-Memory FLTK Icons (Fl_RGB_Image) ---
+struct RGBA8 {
+    unsigned char r, g, b, a;
+};
+
+struct PrettyCanvas {
+    int w, h;
+    std::vector<RGBA8> px;
+
+    PrettyCanvas(int width, int height)
+        : w(width), h(height), px(static_cast<size_t>(width) * height, RGBA8{0, 0, 0, 0}) {}
+
+    void blend_pixel(int x, int y, RGBA8 src) {
+        if (x < 0 || y < 0 || x >= w || y >= h || src.a == 0) return;
+        RGBA8& dst = px[static_cast<size_t>(y) * w + x];
+        float sa = src.a / 255.0f;
+        float da = dst.a / 255.0f;
+        float out_a = sa + da * (1.0f - sa);
+        if (out_a <= 1e-6f) {
+            dst = RGBA8{0, 0, 0, 0};
+            return;
+        }
+        dst.r = static_cast<unsigned char>((src.r * sa + dst.r * da * (1.0f - sa)) / out_a);
+        dst.g = static_cast<unsigned char>((src.g * sa + dst.g * da * (1.0f - sa)) / out_a);
+        dst.b = static_cast<unsigned char>((src.b * sa + dst.b * da * (1.0f - sa)) / out_a);
+        dst.a = static_cast<unsigned char>(std::min(255.0f, out_a * 255.0f));
+    }
+
+    template <typename InsideFn>
+    void raster_ssaa(float minX, float maxX, float minY, float maxY, RGBA8 color, InsideFn&& inside) {
+        const int GRID = 4; // 4x4 = 16 subsamples per pixel
+        int x0 = std::max(0, static_cast<int>(std::floor(minX)));
+        int x1 = std::min(w - 1, static_cast<int>(std::ceil(maxX)));
+        int y0 = std::max(0, static_cast<int>(std::floor(minY)));
+        int y1 = std::min(h - 1, static_cast<int>(std::ceil(maxY)));
+
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                int hits = 0;
+                for (int sy = 0; sy < GRID; ++sy) {
+                    float py = y + (sy + 0.5f) / GRID;
+                    for (int sx = 0; sx < GRID; ++sx) {
+                        float px_ = x + (sx + 0.5f) / GRID;
+                        if (inside(px_, py)) ++hits;
+                    }
+                }
+                if (hits > 0) {
+                    float alpha = static_cast<float>(hits) / static_cast<float>(GRID * GRID);
+                    RGBA8 c = color;
+                    c.a = static_cast<unsigned char>(std::round(color.a * alpha));
+                    blend_pixel(x, y, c);
+                }
+            }
+        }
+    }
+
+    void fill_round_rect(float x, float y, float rw, float rh, float rad, RGBA8 color) {
+        float r = std::min(rad, std::min(rw, rh) * 0.5f);
+        raster_ssaa(x, x + rw, y, y + rh, color, [=](float px_, float py) {
+            float cx = std::max(x + r, std::min(px_, x + rw - r));
+            float cy = std::max(y + r, std::min(py, y + rh - r));
+            float dx = px_ - cx;
+            float dy = py - cy;
+            return (dx * dx + dy * dy) <= r * r;
+        });
+    }
+
+    void fill_circle(float cx, float cy, float r, RGBA8 color) {
+        raster_ssaa(cx - r - 1.0f, cx + r + 1.0f, cy - r - 1.0f, cy + r + 1.0f, color, [=](float px_, float py) {
+            float dx = px_ - cx;
+            float dy = py - cy;
+            return (dx * dx + dy * dy) <= r * r;
+        });
+    }
+
+    void fill_tri(float x0, float y0, float x1, float y1, float x2, float y2, RGBA8 color) {
+        float minX = std::min({x0, x1, x2});
+        float maxX = std::max({x0, x1, x2});
+        float minY = std::min({y0, y1, y2});
+        float maxY = std::max({y0, y1, y2});
+        auto edge = [](float ax, float ay, float bx, float by, float px_, float py_) {
+            return (px_ - ax) * (by - ay) - (py_ - ay) * (bx - ax);
+        };
+        raster_ssaa(minX, maxX, minY, maxY, color, [=](float px_, float py) {
+            float e0 = edge(x1, y1, x2, y2, px_, py);
+            float e1 = edge(x2, y2, x0, y0, px_, py);
+            float e2 = edge(x0, y0, x1, y1, px_, py);
+            return (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
+        });
+    }
+
+    void stroke_capsule(float x0, float y0, float x1, float y1, float width, RGBA8 color) {
+        float rad = width * 0.5f;
+        float dx = x1 - x0, dy = y1 - y0;
+        float len2 = dx * dx + dy * dy;
+        float minX = std::min(x0, x1) - rad - 1.0f;
+        float maxX = std::max(x0, x1) + rad + 1.0f;
+        float minY = std::min(y0, y1) - rad - 1.0f;
+        float maxY = std::max(y0, y1) + rad + 1.0f;
+
+        raster_ssaa(minX, maxX, minY, maxY, color, [=](float px_, float py) {
+            float t = (len2 > 1e-6f)
+                ? std::max(0.0f, std::min(1.0f, ((px_ - x0) * dx + (py - y0) * dy) / len2))
+                : 0.0f;
+            float projX = x0 + t * dx;
+            float projY = y0 + t * dy;
+            float ddx = px_ - projX;
+            float ddy = py - projY;
+            return (ddx * ddx + ddy * ddy) <= rad * rad;
+        });
+    }
+
+    Fl_RGB_Image* to_fl_rgb_image_composited(RGBA8 bg) const {
+        auto* out = new unsigned char[static_cast<size_t>(w) * h * 3];
+        for (int i = 0; i < w * h; ++i) {
+            const RGBA8& s = px[i];
+            float a = s.a / 255.0f;
+            out[i * 3 + 0] = static_cast<unsigned char>(s.r * a + bg.r * (1.0f - a));
+            out[i * 3 + 1] = static_cast<unsigned char>(s.g * a + bg.g * (1.0f - a));
+            out[i * 3 + 2] = static_cast<unsigned char>(s.b * a + bg.b * (1.0f - a));
+        }
+        auto* img = new Fl_RGB_Image(out, w, h, 3);
+        img->alloc_array = 1; // FLTK owns and frees `out`
+        return img;
+    }
+};
+
+class ButtonIconBank {
+public:
+    std::unordered_map<std::string, std::unique_ptr<Fl_RGB_Image>> cache;
+
+    Fl_RGB_Image* get(const std::string& name, bool dark, bool active = false) {
+        std::string key = name + (dark ? "_d" : "_l") + (active ? "_a" : "");
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second.get();
+
+        RGBA8 bg = dark ? RGBA8{52, 52, 60, 255} : RGBA8{235, 235, 235, 255};
+        RGBA8 fg = dark ? RGBA8{238, 240, 246, 255} : RGBA8{28, 30, 36, 255};
+        RGBA8 accent = active ? RGBA8{255, 206, 72, 255} : fg;
+        RGBA8 loop_hi = RGBA8{86, 188, 255, 255};
+        RGBA8 danger = RGBA8{236, 88, 88, 255};
+
+        const int S = 24;
+        PrettyCanvas c(S, S);
+
+        if (name == "prev") {
+            c.fill_round_rect(4.0f, 5.5f, 3.0f, 13.0f, 1.2f, fg);
+            c.fill_tri(19.5f, 5.5f, 19.5f, 18.5f, 8.2f, 12.0f, fg);
+        } else if (name == "play") {
+            c.fill_tri(7.0f, 4.8f, 7.0f, 19.2f, 19.5f, 12.0f, fg);
+        } else if (name == "pause") {
+            c.fill_round_rect(5.5f, 5.2f, 4.5f, 13.6f, 1.5f, fg);
+            c.fill_round_rect(14.0f, 5.2f, 4.5f, 13.6f, 1.5f, fg);
+        } else if (name == "stop") {
+            c.fill_round_rect(5.8f, 5.8f, 12.4f, 12.4f, 2.0f, fg);
+        } else if (name == "next") {
+            c.fill_round_rect(17.0f, 5.5f, 3.0f, 13.0f, 1.2f, fg);
+            c.fill_tri(4.5f, 5.5f, 4.5f, 18.5f, 15.8f, 12.0f, fg);
+        } else if (name == "shuffle") {
+            c.stroke_capsule(4.0f, 7.5f, 8.6f, 7.5f, 2.1f, accent);
+            c.stroke_capsule(8.6f, 7.5f, 14.4f, 16.5f, 2.1f, accent);
+            c.stroke_capsule(14.4f, 16.5f, 17.8f, 16.5f, 2.1f, accent);
+            c.fill_tri(16.6f, 13.6f, 16.6f, 19.4f, 20.6f, 16.5f, accent);
+
+            c.stroke_capsule(4.0f, 16.5f, 8.6f, 16.5f, 2.1f, accent);
+            c.stroke_capsule(8.6f, 16.5f, 14.4f, 7.5f, 2.1f, accent);
+            c.stroke_capsule(14.4f, 7.5f, 17.8f, 7.5f, 2.1f, accent);
+            c.fill_tri(16.6f, 4.6f, 16.6f, 10.4f, 20.6f, 7.5f, accent);
+        } else if (name == "loop_off" || name == "loop_all" || name == "loop_one") {
+            RGBA8 col = (name == "loop_off") ? fg : loop_hi;
+            c.stroke_capsule(5.5f, 7.5f, 16.8f, 7.5f, 2.1f, col);
+            c.fill_tri(15.6f, 4.6f, 15.6f, 10.4f, 20.2f, 7.5f, col);
+            c.stroke_capsule(18.5f, 16.5f, 7.2f, 16.5f, 2.1f, col);
+            c.fill_tri(8.4f, 13.6f, 8.4f, 19.4f, 3.8f, 16.5f, col);
+            if (name == "loop_one") {
+                c.fill_round_rect(10.8f, 10.2f, 2.4f, 4.2f, 1.0f, col);
+            }
+        } else if (name == "theme_light") {
+            RGBA8 sun{255, 206, 72, 255};
+            c.fill_circle(12.0f, 12.0f, 4.4f, sun);
+            for (int i = 0; i < 8; ++i) {
+                float ang = i * 0.78539816f;
+                float x0 = 12.0f + std::cos(ang) * 6.8f;
+                float y0 = 12.0f + std::sin(ang) * 6.8f;
+                float x1 = 12.0f + std::cos(ang) * 9.5f;
+                float y1 = 12.0f + std::sin(ang) * 9.5f;
+                c.stroke_capsule(x0, y0, x1, y1, 2.0f, sun);
+            }
+        } else if (name == "theme_dark") {
+            c.fill_circle(11.4f, 12.2f, 6.6f, fg);
+            c.fill_circle(15.2f, 9.8f, 5.4f, bg);
+        } else if (name == "vol") {
+            c.fill_round_rect(4.5f, 9.5f, 4.2f, 5.0f, 1.2f, fg);
+            c.fill_tri(8.0f, 9.5f, 14.0f, 5.2f, 14.0f, 18.8f, fg);
+            c.stroke_capsule(17.0f, 8.5f, 17.0f, 15.5f, 2.0f, fg);
+        } else if (name == "add") {
+            c.fill_round_rect(10.6f, 5.0f, 2.8f, 14.0f, 1.3f, fg);
+            c.fill_round_rect(5.0f, 10.6f, 14.0f, 2.8f, 1.3f, fg);
+        } else if (name == "load_m3u") {
+            c.fill_round_rect(3.5f, 6.0f, 7.5f, 3.0f, 1.2f, fg);
+            c.fill_round_rect(3.5f, 8.2f, 17.0f, 10.8f, 2.0f, fg);
+        } else if (name == "save_m3u") {
+            c.fill_round_rect(4.5f, 4.5f, 15.0f, 15.0f, 2.0f, fg);
+            c.fill_round_rect(8.0f, 5.5f, 7.0f, 4.8f, 1.0f, bg);
+            c.fill_round_rect(7.5f, 13.2f, 9.0f, 5.2f, 1.0f, bg);
+        } else if (name == "up") {
+            c.fill_tri(12.0f, 4.5f, 6.2f, 11.8f, 17.8f, 11.8f, fg);
+            c.fill_round_rect(9.8f, 11.2f, 4.4f, 8.2f, 1.4f, fg);
+        } else if (name == "down") {
+            c.fill_tri(12.0f, 19.5f, 6.2f, 12.2f, 17.8f, 12.2f, fg);
+            c.fill_round_rect(9.8f, 4.6f, 4.4f, 8.2f, 1.4f, fg);
+        } else if (name == "del") {
+            c.stroke_capsule(6.2f, 6.2f, 17.8f, 17.8f, 2.6f, danger);
+            c.stroke_capsule(17.8f, 6.2f, 6.2f, 17.8f, 2.6f, danger);
+        } else if (name == "clr") {
+            c.stroke_capsule(5.5f, 6.8f, 18.5f, 6.8f, 2.2f, fg);
+            c.fill_round_rect(9.6f, 4.2f, 4.8f, 2.4f, 1.0f, fg);
+            c.fill_round_rect(7.2f, 8.6f, 9.6f, 10.6f, 1.6f, fg);
+        }
+
+        auto img = std::unique_ptr<Fl_RGB_Image>(c.to_fl_rgb_image_composited(bg));
+        Fl_RGB_Image* raw = img.get();
+        cache[key] = std::move(img);
+        return raw;
+    }
+};
+
 struct FileChooserThemeGuard {
     uchar prev_r, prev_g, prev_b;
     uchar prev2_r, prev2_g, prev2_b;
@@ -238,12 +468,13 @@ struct AudioPlayer {
     int shuffle_pos = -1;
     std::mt19937 rng;
 
+    ButtonIconBank icons;
     PlayerWindow* window = nullptr;
     Fl_Box* title_box = nullptr;
     Fl_Box* time_box = nullptr;
     Fl_Button* play_btn = nullptr;
-    Fl_Light_Button* shuffle_btn = nullptr;
-    Fl_Light_Button* loop_btn = nullptr;
+    Fl_Button* shuffle_btn = nullptr;
+    Fl_Button* loop_btn = nullptr;
     Fl_Hor_Slider* pos_slider = nullptr;
     Fl_Hor_Value_Slider* vol_slider = nullptr;
     Fl_Multi_Browser* list_browser = nullptr;
@@ -287,19 +518,9 @@ struct AudioPlayer {
         }
     }
 
-    void sync_loop_ui() {
-        if (!loop_btn) return;
-        if (loop_mode == LOOP_OFF) {
-            loop_btn->value(0);
-            loop_btn->label("Loop: Off");
-        } else if (loop_mode == LOOP_ALL) {
-            loop_btn->value(1);
-            loop_btn->label("Loop: All");
-        } else {
-            loop_btn->value(1);
-            loop_btn->label("Loop: One");
-        }
-    }
+    void set_play_button_icon(bool playing);
+    void sync_shuffle_ui(bool do_redraw = true);
+    void sync_loop_ui(bool do_redraw = true);
 
     void apply_sound_looping() {
         if (!sound_loaded) return;
@@ -311,7 +532,7 @@ struct AudioPlayer {
         else if (loop_mode == LOOP_ALL) loop_mode = LOOP_ONE;
         else loop_mode = LOOP_OFF;
 
-        sync_loop_ui();
+        sync_loop_ui(true);
         apply_sound_looping();
     }
 
@@ -333,7 +554,7 @@ struct AudioPlayer {
         last_slider_ratio = -1.0;
         seek_cooldown_until = 0.0;
         last_time_label.clear();
-        if (play_btn) play_btn->label("Play");
+        set_play_button_icon(false);
         if (pos_slider) pos_slider->value(0.0);
         set_time_label_if_changed("00:00 / 00:00");
         sync_now_playing_file();
@@ -430,10 +651,10 @@ struct AudioPlayer {
             if (start_playing) {
                 ma_sound_start(&sound);
                 is_playing = true;
-                if (play_btn) play_btn->label("Pause");
+                set_play_button_icon(true);
             } else {
                 is_playing = false;
-                if (play_btn) play_btn->label("Play");
+                set_play_button_icon(false);
             }
 
             sync_now_playing_file();
@@ -628,6 +849,7 @@ struct AudioPlayer {
         if (shuffle_enabled) {
             rebuild_shuffle_order(current_index);
         }
+        sync_shuffle_ui(true);
     }
 
     void next_track(bool manual) {
@@ -697,11 +919,11 @@ struct AudioPlayer {
         if (is_playing) {
             ma_sound_stop(&sound);
             is_playing = false;
-            if (play_btn) play_btn->label("Play");
+            set_play_button_icon(false);
         } else {
             ma_sound_start(&sound);
             is_playing = true;
-            if (play_btn) play_btn->label("Pause");
+            set_play_button_icon(true);
         }
         sync_now_playing_file();
     }
@@ -713,7 +935,7 @@ struct AudioPlayer {
         is_playing = false;
         last_slider_ratio = 0.0;
         seek_cooldown_until = 0.0;
-        if (play_btn) play_btn->label("Play");
+        set_play_button_icon(false);
         if (pos_slider) pos_slider->value(0.0);
         sync_now_playing_file();
         update_position_ui();
@@ -803,9 +1025,10 @@ struct AudioPlayer {
     }
 };
 
-class PlayerWindow : public Fl_Window {
+class PlayerWindow : public Fl_Double_Window {
 public:
     bool dark_mode = true;
+    AudioPlayer* player = nullptr;
 
     Fl_Box* title_box = nullptr;
     Fl_Button* theme_btn = nullptr;
@@ -816,8 +1039,8 @@ public:
     Fl_Button* play_btn = nullptr;
     Fl_Button* stop_btn = nullptr;
     Fl_Button* next_btn = nullptr;
-    Fl_Light_Button* shuffle_btn = nullptr;
-    Fl_Light_Button* loop_btn = nullptr;
+    Fl_Button* shuffle_btn = nullptr;
+    Fl_Button* loop_btn = nullptr;
 
     Fl_Box* vol_label = nullptr;
     Fl_Hor_Value_Slider* vol_slider = nullptr;
@@ -831,7 +1054,47 @@ public:
     Fl_Button* rem_btn = nullptr;
     Fl_Button* clr_btn = nullptr;
 
-    PlayerWindow(int w, int h, const char* title) : Fl_Window(w, h, title) {}
+    PlayerWindow(int w, int h, const char* title) : Fl_Double_Window(w, h, title) {}
+
+    void apply_fltk_icons(bool dark) {
+        if (!player) return;
+        ButtonIconBank& bank = player->icons;
+
+        auto bind_icon = [&](Fl_Button* b, const char* name, const char* tip, bool active = false) {
+            if (!b) return;
+            Fl_RGB_Image* img = bank.get(name, dark, active);
+            b->label("");
+            b->image(img);
+            b->deimage(img);
+            b->align(FL_ALIGN_IMAGE_BACKDROP);
+            b->tooltip(tip);
+        };
+
+        bind_icon(theme_btn, dark ? "theme_light" : "theme_dark",
+                  dark ? "Switch to Light Theme" : "Switch to Dark Theme");
+        bind_icon(prev_btn, "prev", "Previous Track");
+        bind_icon(play_btn, player->is_playing ? "pause" : "play",
+                  player->is_playing ? "Pause" : "Play");
+        bind_icon(stop_btn, "stop", "Stop");
+        bind_icon(next_btn, "next", "Next Track");
+        bind_icon(add_btn, "add", "Add MP3 Files");
+        bind_icon(load_m3u_btn, "load_m3u", "Load M3U Playlist");
+        bind_icon(save_m3u_btn, "save_m3u", "Save M3U Playlist");
+        bind_icon(up_btn, "up", "Move Up");
+        bind_icon(down_btn, "down", "Move Down");
+        bind_icon(rem_btn, "del", "Remove Selected");
+        bind_icon(clr_btn, "clr", "Clear Playlist");
+
+        if (vol_label) {
+            vol_label->label("");
+            vol_label->image(bank.get("vol", dark, false));
+            vol_label->align(FL_ALIGN_IMAGE_BACKDROP);
+            vol_label->tooltip("Volume");
+        }
+
+        player->sync_shuffle_ui(false);
+        player->sync_loop_ui(false);
+    }
 
     void apply_theme(bool dark, bool persist = true) {
         dark_mode = dark;
@@ -847,7 +1110,6 @@ public:
         Fl_Color list_bg  = dark ? fl_rgb_color(22, 22, 26)    : FL_BACKGROUND2_COLOR;
         Fl_Color fg       = dark ? fl_rgb_color(235, 235, 240) : FL_FOREGROUND_COLOR;
         Fl_Color accent   = dark ? fl_rgb_color(70, 130, 210)  : FL_SELECTION_COLOR;
-        Fl_Color light_on = dark ? fl_rgb_color(255, 210, 80)  : FL_YELLOW;
 
         color(bg);
 
@@ -860,6 +1122,7 @@ public:
             time_box->labelcolor(fg);
         }
         if (vol_label) {
+            vol_label->color(bg);
             vol_label->labelcolor(fg);
         }
 
@@ -883,7 +1146,7 @@ public:
         }
 
         Fl_Button* buttons[] = {
-            theme_btn, prev_btn, play_btn, stop_btn, next_btn,
+            theme_btn, prev_btn, play_btn, stop_btn, next_btn, shuffle_btn, loop_btn,
             add_btn, load_m3u_btn, save_m3u_btn, up_btn, down_btn, rem_btn, clr_btn
         };
         for (Fl_Button* b : buttons) {
@@ -893,18 +1156,7 @@ public:
             b->selection_color(accent);
         }
 
-        Fl_Light_Button* light_buttons[] = { shuffle_btn, loop_btn };
-        for (Fl_Light_Button* lb : light_buttons) {
-            if (!lb) continue;
-            lb->color(btn_bg);
-            lb->labelcolor(fg);
-            lb->selection_color(light_on);
-        }
-
-        if (theme_btn) {
-            theme_btn->label(dark ? "Light" : "Dark");
-        }
-
+        apply_fltk_icons(dark);
         redraw();
     }
 
@@ -923,63 +1175,137 @@ public:
         if (time_box) time_box->resize(pad + slider_w + 6, 46, time_w, 20);
 
         const int transport_y = 76;
-        const int transport_h = 30;
-        const int fixed_transport = 54 + 62 + 54 + 54 + 92 + 88 + gap * 5;
+        const int transport_h = 32;
+        const int fixed_transport = 56 + 62 + 56 + 56 + 64 + 88 + gap * 5;
         double scale = static_cast<double>(inner_w) / static_cast<double>(std::max(1, fixed_transport));
         int x = pad;
         auto place_t = [&](Fl_Widget* w, int base_w) {
             if (!w) return;
-            int bw = std::max(36, static_cast<int>(std::round(base_w * scale)));
+            int bw = std::max(40, static_cast<int>(std::round(base_w * scale)));
             w->resize(x, transport_y, bw, transport_h);
             x += bw + gap;
         };
-        place_t(prev_btn, 54);
+        place_t(prev_btn, 56);
         place_t(play_btn, 62);
-        place_t(stop_btn, 54);
-        place_t(next_btn, 54);
-        place_t(shuffle_btn, 92);
+        place_t(stop_btn, 56);
+        place_t(next_btn, 56);
+        place_t(shuffle_btn, 64);
         if (loop_btn) {
-            int rem_w = std::max(56, (pad + inner_w) - x);
+            int rem_w = std::max(60, (pad + inner_w) - x);
             loop_btn->resize(x, transport_y, rem_w, transport_h);
         }
 
         const int vol_label_w = 58;
-        if (vol_label) vol_label->resize(pad, 115, vol_label_w, 22);
-        if (vol_slider) vol_slider->resize(pad + vol_label_w, 115, std::max(80, inner_w - vol_label_w), 22);
+        if (vol_label) vol_label->resize(pad, 117, vol_label_w, 22);
+        if (vol_slider) vol_slider->resize(pad + vol_label_w, 117, std::max(80, inner_w - vol_label_w), 22);
 
-        const int btn_h = 30;
+        const int btn_h = 32;
         const int bottom_y = std::max(185, H - pad - btn_h);
-        const int fixed_bottom = 72 + 76 + 76 + 42 + 48 + 45 + 41 + gap * 6;
+        const int fixed_bottom = 56 + 56 + 56 + 50 + 50 + 50 + 50 + gap * 6;
         double bscale = static_cast<double>(inner_w) / static_cast<double>(std::max(1, fixed_bottom));
         x = pad;
         auto place_b = [&](Fl_Widget* w, int base_w) {
             if (!w) return;
-            int bw = std::max(32, static_cast<int>(std::round(base_w * bscale)));
+            int bw = std::max(38, static_cast<int>(std::round(base_w * bscale)));
             w->resize(x, bottom_y, bw, btn_h);
             x += bw + gap;
         };
-        place_b(add_btn, 72);
-        place_b(load_m3u_btn, 76);
-        place_b(save_m3u_btn, 76);
-        place_b(up_btn, 42);
-        place_b(down_btn, 48);
-        place_b(rem_btn, 45);
+        place_b(add_btn, 56);
+        place_b(load_m3u_btn, 56);
+        place_b(save_m3u_btn, 56);
+        place_b(up_btn, 50);
+        place_b(down_btn, 50);
+        place_b(rem_btn, 50);
         if (clr_btn) {
-            int rem_w = std::max(34, (pad + inner_w) - x);
+            int rem_w = std::max(42, (pad + inner_w) - x);
             clr_btn->resize(x, bottom_y, rem_w, btn_h);
         }
 
-        const int list_top = 148;
+        const int list_top = 150;
         const int list_h = std::max(60, bottom_y - 10 - list_top);
         if (list_browser) list_browser->resize(pad, list_top, inner_w, list_h);
     }
 
     void resize(int X, int Y, int W, int H) override {
-        Fl_Window::resize(X, Y, W, H);
+        Fl_Double_Window::resize(X, Y, W, H);
         layout_controls(W, H);
         redraw();
     }
 };
+
+void AudioPlayer::set_play_button_icon(bool playing) {
+    if (!play_btn) return;
+    bool dark = window ? window->dark_mode : true;
+    Fl_RGB_Image* img = icons.get(playing ? "pause" : "play", dark, false);
+    const char* tip = playing ? "Pause" : "Play";
+    bool changed = (play_btn->image() != img) || (!play_btn->tooltip() || std::strcmp(play_btn->tooltip(), tip) != 0);
+    if (play_btn->image() != img) {
+        play_btn->label("");
+        play_btn->image(img);
+        play_btn->deimage(img);
+        play_btn->align(FL_ALIGN_IMAGE_BACKDROP);
+    }
+    if (!play_btn->tooltip() || std::strcmp(play_btn->tooltip(), tip) != 0) {
+        play_btn->tooltip(tip);
+    }
+    if (changed) {
+        play_btn->redraw();
+    }
+}
+
+void AudioPlayer::sync_shuffle_ui(bool do_redraw) {
+    if (!shuffle_btn) return;
+    bool dark = window ? window->dark_mode : true;
+    Fl_RGB_Image* img = icons.get("shuffle", dark, shuffle_enabled);
+    const char* tip = shuffle_enabled ? "Shuffle: On" : "Shuffle: Off";
+
+    bool changed = (shuffle_btn->image() != img) || (!shuffle_btn->tooltip() || std::strcmp(shuffle_btn->tooltip(), tip) != 0);
+    if (shuffle_btn->image() != img) {
+        shuffle_btn->label("");
+        shuffle_btn->image(img);
+        shuffle_btn->deimage(img);
+        shuffle_btn->align(FL_ALIGN_IMAGE_BACKDROP);
+    }
+    if (!shuffle_btn->tooltip() || std::strcmp(shuffle_btn->tooltip(), tip) != 0) {
+        shuffle_btn->tooltip(tip);
+    }
+    if (do_redraw && changed) {
+        shuffle_btn->redraw();
+    }
+}
+
+void AudioPlayer::sync_loop_ui(bool do_redraw) {
+    if (!loop_btn) return;
+    bool dark = window ? window->dark_mode : true;
+    const char* icon_name = "loop_off";
+    const char* tip = "Loop: Off";
+    bool active = false;
+
+    if (loop_mode == LOOP_ALL) {
+        icon_name = "loop_all";
+        tip = "Loop: All";
+        active = true;
+    } else if (loop_mode == LOOP_ONE) {
+        icon_name = "loop_one";
+        tip = "Loop: One";
+        active = true;
+    }
+
+    Fl_RGB_Image* img = icons.get(icon_name, dark, active);
+    bool changed = (loop_btn->image() != img) || (!loop_btn->tooltip() || std::strcmp(loop_btn->tooltip(), tip) != 0);
+    if (loop_btn->image() != img) {
+        loop_btn->label("");
+        loop_btn->image(img);
+        loop_btn->deimage(img);
+        loop_btn->align(FL_ALIGN_IMAGE_BACKDROP);
+    }
+    if (!loop_btn->tooltip() || std::strcmp(loop_btn->tooltip(), tip) != 0) {
+        loop_btn->tooltip(tip);
+    }
+    if (do_redraw && changed) {
+        loop_btn->redraw();
+    }
+}
 
 // --- FLTK Callbacks ---
 static void tick_cb(void* userdata) {
@@ -1073,9 +1399,9 @@ static void next_cb(Fl_Widget*, void* userdata) {
     static_cast<AudioPlayer*>(userdata)->next_track(true);
 }
 
-static void shuffle_cb(Fl_Widget* w, void* userdata) {
-    auto* btn = static_cast<Fl_Light_Button*>(w);
-    static_cast<AudioPlayer*>(userdata)->toggle_shuffle(btn->value() != 0);
+static void shuffle_cb(Fl_Widget*, void* userdata) {
+    auto* player = static_cast<AudioPlayer*>(userdata);
+    player->toggle_shuffle(!player->shuffle_enabled);
 }
 
 static void loop_cb(Fl_Widget*, void* userdata) {
@@ -1134,6 +1460,7 @@ int main(int argc, char** argv) {
     PlayerWindow* win = new PlayerWindow(460, 370, "BMP MP3 Player");
     AudioPlayer player;
     player.window = win;
+    win->player = &player;
 
     win->title_box = new Fl_Box(15, 12, 371, 28, "No file loaded");
     win->title_box->box(FL_FLAT_BOX);
@@ -1141,7 +1468,7 @@ int main(int argc, char** argv) {
     win->title_box->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT | FL_ALIGN_CLIP);
     player.title_box = win->title_box;
 
-    win->theme_btn = new Fl_Button(391, 12, 54, 28, "Light");
+    win->theme_btn = new Fl_Button(391, 12, 54, 28);
     win->theme_btn->clear_visible_focus();
     win->theme_btn->callback(theme_cb, win);
 
@@ -1159,59 +1486,65 @@ int main(int argc, char** argv) {
     win->time_box->align(FL_ALIGN_INSIDE | FL_ALIGN_RIGHT | FL_ALIGN_CLIP);
     player.time_box = win->time_box;
 
-    win->prev_btn = new Fl_Button(15, 76, 54, 30, "Prev");
+    win->prev_btn = new Fl_Button(15, 76, 56, 32);
     win->prev_btn->callback(prev_cb, &player);
 
-    win->play_btn = new Fl_Button(74, 76, 62, 30, "Play");
+    win->play_btn = new Fl_Button(76, 76, 62, 32);
     win->play_btn->callback(play_cb, &player);
     player.play_btn = win->play_btn;
 
-    win->stop_btn = new Fl_Button(141, 76, 54, 30, "Stop");
+    win->stop_btn = new Fl_Button(143, 76, 56, 32);
     win->stop_btn->callback(stop_cb, &player);
 
-    win->next_btn = new Fl_Button(200, 76, 54, 30, "Next");
+    win->next_btn = new Fl_Button(204, 76, 56, 32);
     win->next_btn->callback(next_cb, &player);
 
-    win->shuffle_btn = new Fl_Light_Button(260, 76, 92, 30, "Shuffle");
+    win->shuffle_btn = new Fl_Button(265, 76, 64, 32);
+    win->shuffle_btn->box(FL_FLAT_BOX);
+    win->shuffle_btn->down_box(FL_FLAT_BOX);
+    win->shuffle_btn->clear_visible_focus();
     win->shuffle_btn->callback(shuffle_cb, &player);
     player.shuffle_btn = win->shuffle_btn;
 
-    win->loop_btn = new Fl_Light_Button(357, 76, 88, 30, "Loop: Off");
+    win->loop_btn = new Fl_Button(334, 76, 111, 32);
+    win->loop_btn->box(FL_FLAT_BOX);
+    win->loop_btn->down_box(FL_FLAT_BOX);
+    win->loop_btn->clear_visible_focus();
     win->loop_btn->callback(loop_cb, &player);
     player.loop_btn = win->loop_btn;
 
-    win->vol_label = new Fl_Box(15, 115, 58, 22, "Volume");
+    win->vol_label = new Fl_Box(15, 117, 58, 22);
     win->vol_label->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT | FL_ALIGN_CLIP);
 
-    win->vol_slider = new Fl_Hor_Value_Slider(73, 115, 372, 22);
+    win->vol_slider = new Fl_Hor_Value_Slider(73, 117, 372, 22);
     win->vol_slider->bounds(0.0, 1.0);
     win->vol_slider->value(0.8);
     win->vol_slider->callback(vol_cb, &player);
     player.vol_slider = win->vol_slider;
 
-    win->list_browser = new Fl_Multi_Browser(15, 148, 430, 165);
+    win->list_browser = new Fl_Multi_Browser(15, 150, 430, 165);
     win->list_browser->callback(browser_cb, &player);
     player.list_browser = win->list_browser;
 
-    win->add_btn = new Fl_Button(15, 323, 72, 30, "+ MP3");
+    win->add_btn = new Fl_Button(15, 323, 56, 32);
     win->add_btn->callback(add_mp3_cb, &player);
 
-    win->load_m3u_btn = new Fl_Button(92, 323, 76, 30, "Load M3U");
+    win->load_m3u_btn = new Fl_Button(76, 323, 56, 32);
     win->load_m3u_btn->callback(load_m3u_cb, &player);
 
-    win->save_m3u_btn = new Fl_Button(173, 323, 76, 30, "Save M3U");
+    win->save_m3u_btn = new Fl_Button(137, 323, 56, 32);
     win->save_m3u_btn->callback(save_m3u_cb, &player);
 
-    win->up_btn = new Fl_Button(254, 323, 42, 30, "Up");
+    win->up_btn = new Fl_Button(198, 323, 50, 32);
     win->up_btn->callback(up_cb, &player);
 
-    win->down_btn = new Fl_Button(301, 323, 48, 30, "Down");
+    win->down_btn = new Fl_Button(253, 323, 50, 32);
     win->down_btn->callback(down_cb, &player);
 
-    win->rem_btn = new Fl_Button(354, 323, 45, 30, "Del");
+    win->rem_btn = new Fl_Button(308, 323, 50, 32);
     win->rem_btn->callback(remove_cb, &player);
 
-    win->clr_btn = new Fl_Button(404, 323, 41, 30, "Clr");
+    win->clr_btn = new Fl_Button(363, 323, 82, 32);
     win->clr_btn->callback(clear_cb, &player);
 
     win->layout_controls(win->w(), win->h());
