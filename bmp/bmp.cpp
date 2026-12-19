@@ -78,6 +78,14 @@ static std::string stem_from_path(const std::string& path) {
     return base.substr(0, dot);
 }
 
+static std::string strip_mp3_suffix(std::string s) {
+    std::string lower = to_lower_ascii(s);
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".mp3") == 0) {
+        s.erase(s.size() - 4);
+    }
+    return s;
+}
+
 static std::string get_temp_dir_path() {
     char temp_dir[MAX_PATH];
     DWORD len = GetTempPathA(MAX_PATH, temp_dir);
@@ -681,7 +689,7 @@ struct AudioPlayer {
             if (paths[i].empty()) continue;
             PlaylistItem item;
             item.path = normalize_slashes(paths[i]);
-            item.title = basename_from_path(item.path);
+            item.title = stem_from_path(item.path);
             playlist.push_back(item);
             ++added_count;
         }
@@ -815,7 +823,7 @@ struct AudioPlayer {
 
             PlaylistItem item;
             item.path = full_path;
-            item.title = pending_title.empty() ? basename_from_path(full_path) : pending_title;
+            item.title = pending_title.empty() ? stem_from_path(full_path) : strip_mp3_suffix(pending_title);
             pending_title.clear();
             loaded.push_back(item);
         }
