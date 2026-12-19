@@ -1165,63 +1165,46 @@ public:
         const int gap = 5;
         const int inner_w = std::max(200, W - pad * 2);
 
-        const int theme_w = 54;
-        if (title_box) title_box->resize(pad, 12, std::max(120, inner_w - theme_w - gap), 28);
-        if (theme_btn) theme_btn->resize(pad + inner_w - theme_w, 12, theme_w, 28);
+        const int btn_h = 32;
+        const int btn_w = std::max(38, (inner_w - gap * 6) / 7);
 
+        if (title_box) title_box->resize(pad, 12, std::max(120, inner_w - btn_w - gap), btn_h);
+        if (theme_btn) theme_btn->resize(pad + inner_w - btn_w, 12, btn_w, btn_h);
+
+        const int seek_y = 50;
         const int time_w = 96;
         const int slider_w = std::max(80, inner_w - time_w - 6);
-        if (pos_slider) pos_slider->resize(pad, 46, slider_w, 20);
-        if (time_box) time_box->resize(pad + slider_w + 6, 46, time_w, 20);
+        if (pos_slider) pos_slider->resize(pad, seek_y, slider_w, 20);
+        if (time_box) time_box->resize(pad + slider_w + 6, seek_y, time_w, 20);
 
-        const int transport_y = 76;
-        const int transport_h = 32;
-        const int fixed_transport = 56 + 62 + 56 + 56 + 64 + 88 + gap * 5;
-        double scale = static_cast<double>(inner_w) / static_cast<double>(std::max(1, fixed_transport));
-        int x = pad;
-        auto place_t = [&](Fl_Widget* w, int base_w) {
-            if (!w) return;
-            int bw = std::max(40, static_cast<int>(std::round(base_w * scale)));
-            w->resize(x, transport_y, bw, transport_h);
-            x += bw + gap;
+        const int transport_y = 78;
+        Fl_Widget* transport_btns[] = {
+            prev_btn, play_btn, stop_btn, next_btn, shuffle_btn, loop_btn
         };
-        place_t(prev_btn, 56);
-        place_t(play_btn, 62);
-        place_t(stop_btn, 56);
-        place_t(next_btn, 56);
-        place_t(shuffle_btn, 64);
-        if (loop_btn) {
-            int rem_w = std::max(60, (pad + inner_w) - x);
-            loop_btn->resize(x, transport_y, rem_w, transport_h);
+        const int transport_total_w = 6 * btn_w + 5 * gap;
+        int x = pad + (inner_w - transport_total_w) / 2;
+        for (Fl_Widget* b : transport_btns) {
+            if (b) b->resize(x, transport_y, btn_w, btn_h);
+            x += btn_w + gap;
         }
 
+        const int vol_y = 119;
         const int vol_label_w = 58;
-        if (vol_label) vol_label->resize(pad, 117, vol_label_w, 22);
-        if (vol_slider) vol_slider->resize(pad + vol_label_w, 117, std::max(80, inner_w - vol_label_w), 22);
+        if (vol_label) vol_label->resize(pad, vol_y, vol_label_w, 22);
+        if (vol_slider) vol_slider->resize(pad + vol_label_w, vol_y, std::max(80, inner_w - vol_label_w), 22);
 
-        const int btn_h = 32;
         const int bottom_y = std::max(185, H - pad - btn_h);
-        const int fixed_bottom = 56 + 56 + 56 + 50 + 50 + 50 + 50 + gap * 6;
-        double bscale = static_cast<double>(inner_w) / static_cast<double>(std::max(1, fixed_bottom));
-        x = pad;
-        auto place_b = [&](Fl_Widget* w, int base_w) {
-            if (!w) return;
-            int bw = std::max(38, static_cast<int>(std::round(base_w * bscale)));
-            w->resize(x, bottom_y, bw, btn_h);
-            x += bw + gap;
+        Fl_Widget* bottom_btns[] = {
+            add_btn, load_m3u_btn, save_m3u_btn, up_btn, down_btn, rem_btn, clr_btn
         };
-        place_b(add_btn, 56);
-        place_b(load_m3u_btn, 56);
-        place_b(save_m3u_btn, 56);
-        place_b(up_btn, 50);
-        place_b(down_btn, 50);
-        place_b(rem_btn, 50);
-        if (clr_btn) {
-            int rem_w = std::max(42, (pad + inner_w) - x);
-            clr_btn->resize(x, bottom_y, rem_w, btn_h);
+        const int bottom_total_w = 7 * btn_w + 6 * gap;
+        x = pad + (inner_w - bottom_total_w) / 2;
+        for (Fl_Widget* b : bottom_btns) {
+            if (b) b->resize(x, bottom_y, btn_w, btn_h);
+            x += btn_w + gap;
         }
 
-        const int list_top = 150;
+        const int list_top = 152;
         const int list_h = std::max(60, bottom_y - 10 - list_top);
         if (list_browser) list_browser->resize(pad, list_top, inner_w, list_h);
     }
